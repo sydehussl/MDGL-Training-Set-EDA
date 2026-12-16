@@ -1,0 +1,398 @@
+---
+title: "Program Recommender EDA"
+author: "Chris Grace"
+format: 
+  html:
+    theme: cosmo
+    toc: true
+---
+
+# Primary Objectives
+
+The original goal was to model a patient's propensity to register for an event
+given their CRM profile, web traffic, and the program type, but this is not possible
+since the training set only contains records for subjects who registered.
+
+Instead, we'll try to model the following for each subject:
+
+## Goal 1: Topic Choice given Registration 
+
+$$P(\text{Chose topic i } | \text{ registered for event, X})$$
+The probability they registered for a program with topic $i$, given they registered
+for a program and their individual signals (denoted $X$). 
+
+This gives us insight on the program topics that appeal to patients. With a well-fit model,
+we can formally test which patient factors are most associated with a propensity to prefer specific
+event types.
+
+## Goal 2: Attendance given Registration
+$$P(\text{Attended event }| \text{ topic i, registered for event, X})$$
+The probability they attended the event given the event topic, that they registered, and their individual signals.
+
+Modeling attendance propensity can highlight which programs drive conversion from concern to testing and treatment readiness.
+
+# Primary Outcome Measures
+
+## Topic Choice by Registration
+For goal 1, our outcome measure is `program_topic`, 1 of 10 possible program topics. We're excluding Spanish programs and the "Meet Madrigal Patient Support" topic since they have such few registrations.
+
+The distribution in the data set is:
+```{r, warning=FALSE, message = FALSE}
+library(dplyr)
+
+setwd("~/MRM Health/Program Recommender")
+
+# only pull real data
+full_data <- readxl::read_xlsx("training_set.xlsx", 
+                               sheet = "Data",
+                               n_max = 190)
+
+exclude_topics <- c("Análisis de laboratorio y diagnóstico por imágenes",
+                    "La vida con MASH",
+                    "La función de las pruebas hepáticas",
+                    "Meet Madrigal Patient Support")
+
+full_data <- full_data |> filter(! program_topic %in% exclude_topics)
+
+# count topic registration
+count(full_data, program_topic, sort = TRUE) |> mutate(propoportion = round(n/nrow(full_data), 3))
+```
+
+To reduce the complexity of our model, we'll group these topics into families:
+
+- **Testing and Diagnosis**
+Includes `Role of Liver Testing`, `Tests for Liver Scarring`, and `Labs & Imaging`.
+
+- **Lifestyle**
+Includes `Nutrition & Exercise`, `Boost Your Liver Health`
+
+- **Living with MASH**
+Includes `Mind Body & MASH`, `Coping with Chronic Disease`, `Everyday Life & NASH`, `Finding Support`, and `Life with MASH`
+
+For goal 2, we'll use `attendance_status` as our response variable.
+```{r}
+# Apoorv said every patient with 'invalid' status at least registered for an event
+full_data <- full_data |> mutate(attendance_status = if_else(attendance_status == "Invalid",
+                                                             "Registered",
+                                                             attendance_status))
+
+count(full_data, attendance_status, sort = TRUE)
+```
+
+We only observed 7 confirmed attendees! We don't have enough data to reliably estimate attendance! Until we can get the full data set, **we can only work on goal 1!**.
+
+# Deriving Features
+
+With around 50 observations per topic family, we can choose **5-6 predictor variables**. 
+
+Intuitively, we can think of some potentially relevant features:
+
+- **Disease Status**: We expect diagnosed patients to seek treatment options and prospective patients to seek testing information
+- **Program Format**: Patients have higher perpensity of registering for virtual events compared to in-person events, so we should include this in our model
+- **Entry Channel**: Patients in the branded CDP are more likely to seek information on the branded treatment
+- **Testing Engagement** *(Derived)*: Across testing-focused signals, are patients engaged? We'd naturally expect these patients prefer information on liver testing
+- **Lifestyle Engagement** *(Derived)*: Across lifestyle/nutrition signals, are patients engaged? We'd similarly expect them to engage with lifestyle-focused programs
+- **Age** (at program): Age may play a role in which programs patients choose
+- **Brand Stage** *(Derived)*: 0 if patient hasn't visited the branded or unbranded sites, 1 if they've visited the unbranded site and/or completed an (unbranded) HVA, 2 if they've visited the branded site and/or completed a branded HVA.
+- **Other Topic Count** *(Derived)*: Number of event topics the patient has registered for (previously, not including this event).
+
+In the following sections we'll investigate each predictor and see which ones are viable.
+
+## Disease Status:
+We can get disease status from a few places in the data set. Here I'm deriving it first from the `snow_patient_description`, which will fall back to the `unbranded_diagnosis` and then to `branded_diagnosis`.
+
+The classification scheme is:
+
+- **Caregiver/Supporter**: Non-MASH patient whose diagnosis/description contains `caregiver` or `supporter`
+- **Diagnosed MASH**: Patient has been diagnosed with NAFLD, NASH or MASH
+- **Presumed MASH**: Patient either 1) thinks they may have MASH or 2) has fatty liver disease 
+
+I built classifiers to parse each field to get a reliable metric. If we couldn't discern the disease status, it's set to `Unknown`.
+```{r}
+library(stringr)
+
+classify_snow <- function(raw_snow_desc) {
+  snow_desc <- tolower(raw_snow_desc)
+  
+  dplyr::case_when(
+    str_detect(snow_desc, "caregiver|support|care")    ~ "caregiver_supporter",
+    str_detect(snow_desc, "diagnosed")                 ~ "diagnosed_mash",
+    str_detect(snow_desc, "fatty liver disease|think") ~ "prospect_mash",
+  )
+}
+
+classify_brand_unbrand <- function(raw_diag) {
+  diag <- tolower(raw_diag)
+  
+  dplyr::case_when(
+    str_detect(diag, "caregiver|support")    ~ "caregiver_supporter",
+    str_detect(diag, "nash|nafld|diagnosed|diagwith") ~ "diagnosed_mash",
+    str_detect(diag, "fatty liver disease|think|havefattyliver|testing|resources") ~ "prospect_mash",
+  )
+}
+
+clean_disease_status <- function(raw_snow_desc, raw_unbranded_diag, raw_branded_diag) {
+  coalesce(
+    classify_snow(raw_snow_desc),
+    classify_brand_unbrand(raw_unbranded_diag),
+    classify_brand_unbrand(raw_branded_diag),
+    "unknown"
+  )
+}
+
+modeling_df <- full_data |>
+               mutate(disease_status = clean_disease_status(snow_patient_description,
+                                                            unbranded_diagnosis,
+                                                            branded_diagnosis))
+
+# tally disease status
+count(modeling_df, disease_status)
+```
+
+We're only missing disease status for 11 patients, so **we can reliably use disease status in our model!**
+
+## Program Format
+
+The `program_format` column contains the format of the program (`ABM`= in-person, `Virtual` = virtual)
+```{r}
+unique(full_data$program_format)
+```
+This column is already clean! We can check the spread:
+```{r}
+count(full_data, program_format)
+```
+
+We only observed 4 in-person event registrations, so **we can't use program format as a predictor in the model**.
+
+## Entry Channel
+
+Patients in the data set either came from the unbranded or branded CRM databases. It's also possible that patients are matched to both databases, this is important since it **gives us a way to track patients who made the unbranded-branded conversion**.
+
+Here I derive the entry channel from the branded/unbranded CRM match status:
+```{r}
+classify_entry_channel <- function(branded_status, unbranded_status) {
+  if_else(branded_status == "Matched" & unbranded_status == "Matched", "both", 
+          if_else(branded_status == "Matched", "branded", 
+                  if_else(unbranded_status == "Matched", "unbranded", "unknown")))
+}
+
+modeling_df <- modeling_df |>
+               mutate(entry_channel = classify_entry_channel(branded_crm_status,
+                                                             unbranded_crm_status))
+# tally entry status
+count(modeling_df, entry_channel)
+```
+
+We observed 22 people from both CRMs register, 64 from the branded CRM, 86 from the unbranded CRM, along with 14 people with unknown entry channel.
+
+We should see how the missingness between `disease_status` and `entry_channel` coincides:
+```{r}
+# query obs with missing disease status or missing entry channel
+modeling_df |> 
+  select(disease_status, entry_channel) |> 
+  filter(disease_status == "unknown" | entry_channel == "unknown")
+```
+
+There are **23 observations where we're missing either `disease_status` or `entry_channel`**! This is more than 10% of our total data. We'd benefit from a mechanism to reduce the amount of missing data. 
+
+My first thought is to check patient's HVAs across the branded/unbranded sites. If they have more actions on the branded site than the unbranded site, it's safe to classify their entry channel as `Branded`.
+```{r}
+modeling_df |>
+  filter(entry_channel == "unknown") |>
+  select(entry_channel, starts_with("hva"))
+```
+
+As you can see, we don't have any web data for these folks since we couldn't match their CRM profile.
+
+**We'll need to figure out how to address SNOW-only registrants!**
+
+## Testing Engagement:
+
+We can leverage the branded/unbranded website data to derive a `testing_engagement` score for each patient! I chose to code it as follows:
+
+- **(3)** If the patient has performed a testing HVA (downloaded the guide or requested testing plan)
+- **(2)** If the patient has watched a testing-focused video and/or clicked a link from a testing-focused marketing email
+- **(1)** If the patient has opened a testing-focused marketing email
+- **(0)** If we haven't recorded any testing-focused engagement for the patient
+
+```{r}
+testing_opens <- paste0("CRM_Opens_", c(
+  "Liver_Test", "Role_of_Liver_Testing", "Importance_of_Testing",
+  "Testing_Promotion", "Testing_Reinforcement", "Tests_for_Liver_Scarring",
+  "Labs_and_Imaging", "Routine_Checks", "Urgency_of_Diagnosis"))
+testing_clicks  <- sub("Opens", "Clicks", testing_opens)
+testing_catalog <- c("catalog_dse_get_tested_now", "catalog_dse_video_getting_tested")
+testing_hva     <- c("hva_dse_asking_liver_test", "hva_dse_test_ddg",
+                     "hva_dse_email_testing_plan", "hva_rez_test_ddg")
+
+testing_cols <- c(testing_opens, testing_clicks, testing_catalog, testing_hva)
+
+any_of_cols <- function(df, cols) as.integer(rowSums(df[cols] == 1, na.rm = TRUE) > 0)
+
+modeling_df <- modeling_df |> mutate(testing_engagement = case_when(
+  any_of_cols(pick(everything()), testing_hva) == 1                                 ~ 3L,
+  any_of_cols(pick(everything()), c(testing_clicks, testing_catalog)) == 1          ~ 2L,
+  any_of_cols(pick(everything()), testing_opens) == 1                               ~ 1L,
+  .default = 0L))
+
+# tally responses
+count(modeling_df, testing_engagement)
+```
+
+We only have **8 observations classified as testing-engaged**, with the other 176 lacking any signal of testing engagement!
+
+Counting the number of testing-engaged actions (HVAs, video views, email clicks) across the training set:
+```{r}
+select(modeling_df, all_of(c(testing_clicks, testing_catalog, testing_hva))) |>
+  summarise(across(everything(), sum)) |>
+  rowSums()
+```
+We recorded none! I need to check with Apoorv if this is expected. 
+
+We know HVAs are relatively rare; the download rate for testing guide was only 0.1% for the October reporting period. This would mean we expect to see only $0.001*184=0.184$ downloads within our training set.
+
+**For now, it seems like deriving a useful testing engagement metric isn't feasible**.
+
+## Lifestyle Engagement
+
+We'll try the same method to derive a `lifestyle_engagement` score for each patient. We have no lifestyle-focused HVAs, so this score will just reflect the patient's engagement with the lifestyle-focused emails. Coded as follows:
+
+- **(2)** If the patient clicks a link within a lifestyle-focused marketing email
+- **(1)** If the patient opens a lifestyle-focused marketing email
+- **(0)** If we haven't recorded any lifestyle-focused engagement from the patient
+```{r}
+lifestyle_groups <- c("Nutrition_and_Exercise", "Boost_Your_Liver_Health",
+                      "Mind_Body_and_MASH", "More_Than_Weight_Loss")
+lifestyle_opens  <- paste0("CRM_Opens_", lifestyle_groups)
+lifestyle_clicks <- paste0("CRM_Clicks_", lifestyle_groups)
+
+modeling_df <- modeling_df |> mutate(lifestyle_engagement = case_when(
+  any_of_cols(pick(everything()), lifestyle_clicks) == 1 ~ 2L,
+  any_of_cols(pick(everything()), lifestyle_opens)  == 1 ~ 1L,
+  .default = 0L))
+
+# tally engagement scores
+count(modeling_df, lifestyle_engagement)
+```
+
+Again, we only have positive engagement from < 10 patients.
+
+It seems safe to assume the patients registering for events should be the most engaged, but we're not seeing strong signals for these patients. 
+
+### Aside: Send/Open Propensity by Entry Channel
+
+I'm curious if a bad join is responsible for the sparsity of the `open` and `click` events, so I made a frequency table showing:
+
+- **Branded/Unbranded CRM Status**: Is the patient in either the branded/unbranded CRM?
+- **Any emails sent**: Was the patient sent any emails? (Should be `TRUE` for all patients)
+- **Any emails opened**: Has the patient opened any emails?
+
+```{r}
+groups    <- sub("^CRM_Sends_", "", grep("^CRM_Sends_", names(modeling_df), value = TRUE))
+send_cols <- paste0("CRM_Sends_", groups)
+open_cols <- paste0("CRM_Opens_", groups)
+
+crm <- modeling_df |> filter(branded_crm_status == "Matched" | unbranded_crm_status == "Matched")
+S <- as.matrix(crm[send_cols]); O <- as.matrix(crm[open_cols])
+
+crm |> mutate(any_send = rowSums(S) > 0, any_open = rowSums(O) > 0) |>
+  count(branded_crm_status, unbranded_crm_status, any_send, any_open)
+```
+
+From the table, two things stand out:
+
+- Patients in **both the unbranded and branded CRMs open emails much more frequently** (27% compared to 7% for unbranded only, 3% branded only)
+- There are 25 patients in the branded CRM and 5 patients in the unbranded CRM **that never were sent any emails**
+
+It was a good idea to include `both` as a level for `entry_channel`, since a patient found in both CRMs is clearly more engaged than a patient found in just one CRM.
+
+I'll check with Apoorv to see why some patients never got emailed.
+
+## Age
+We can derive age from the `birth_year` column, which originally comes from the CDP.
+
+First, we'll make sure we have a birth year for most patients:
+```{r}
+mean(is.na(modeling_df$birth_year))
+```
+Unfortuntely **we're missing birth year for 64% of observations**. This is too much missingness to mitigate. To make things worse, there's no way we can derive age from another field. **It seems like age cannot be used as a predictor in the model**.
+
+## Brand Stage
+
+We'll use this predictor to measure a patient's position in the funnel. Reminder of the levels:
+
+- **(2)** If the patient has visited or completed an HVA on the **branded** site (excluding event registration)
+- **(1)** If the patient has visited or completed an HVA on the **unbranded** site (excluding event registration)
+- **(0)** If the patient has visited neither site (nor completed any HVAs)
+
+```{r}
+classify_brand_stage <- function(df, exclude = c("hva_dse_webinar_registration",
+                                                 "hva_rez_event_registration")) {
+  
+  cols <- function(pattern) setdiff(grep(pattern, names(df), value = TRUE), exclude)
+  any1 <- function(x) rowSums(as.matrix(df[x]) == 1, na.rm = TRUE) > 0
+
+  rez_cols <- cols("^(catalog|hva)_rez_")
+  dse_cols <- cols("^(catalog|hva)_dse_")
+  
+  rez_cols <- c(rez_cols, "hva_dse_visited_rezdiffra")
+  dse_cols <- setdiff(dse_cols, "hva_dse_visited_rezdiffra")
+
+  case_when(
+    any1(rez_cols) ~ 2L,
+    any1(dse_cols) ~ 1L,
+    .default = 0L
+  )
+}
+
+modeling_df <- modeling_df |> mutate(brand_stage = classify_brand_stage(modeling_df))
+
+count(modeling_df, brand_stage)
+```
+We only observed 3 patients who met the criteria for stage 2, and 9 patients who met the criteria for stage 1.
+
+I think this is due to the sparsity of the HVA + web traffic. It might be more prudent to include CRM opens, but this would induce confounding between predictors.
+
+## Other Topic Count
+
+Our final candidate predictor is the number of other topics the patient has registered for. We'll derive it from the `other_topics` field:
+```{r}
+classify_other_topics <- function(registered_topics) {
+  n <- stringr::str_count(registered_topics, stringr::fixed("|"))
+  dplyr::coalesce(n, 0L)
+}
+
+modeling_df <- modeling_df |> mutate(n_other_topics = classify_other_topics(registered_topics))
+
+count(modeling_df, n_other_topics)
+```
+We have a nice spread, but it's odd that there are 9 patients who registered for 6 topics and none that registered for 5.
+
+# EDA Results
+
+## Model Details
+
+- Sample data has 190 real rows, cut to 184 after removing uncommon topics
+- Outcome is `topic_family`, with values `Testing` (70), `Lifestyle` (49), and `Living with MASH` (65)
+- Candidate Model: Penalized multinomial with max 15 predictors
+- Predictors: disease status, entry channel, other topics
+- Dropped Predictors: Event format, Age, Testing & lifestyle engagement
+
+## Open Issues:
+
+- **Sparse CRM Opens**: We observed very few CRM opens (only %8 of CRM-matched patients opened anything). **Do the CRM opens + sends tables cover the same window in time?**
+- **Zero HVAs + Clicks**: We observed almost no high value actions:
+```{r}
+select(modeling_df, starts_with("hva")) |> colSums()
+```
+
+- **Sparse Web Traffic**: Similar to other issues, we have very sparse web traffic data
+- **SNOW-Only Patients**: Roughly 7% of patients aren't matched to either CRM. **How should we handle these cases?**
+- **25 Branded Patients Never Sent Email**: Self-explanatory, also applies to 5 unbranded patients. **Why is this the case?**
+- **Leakage**: We don't query signals by time window, so there's post-event data leaking. **With Fervis, we should decide if this is acceptable going forward**
+
+## Next Steps:
+
+- **Include non-registrants from CRM**: Include data on patients who were sent invitations to events but did not register (allows us to model registration!)
+- **Compute features as a cutoff date**: Query based on registration date to avoid post-event data leakage
+- **No Synthetic rows**
